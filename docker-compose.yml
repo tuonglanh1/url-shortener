@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: youpass
+      POSTGRES_PASSWORD: youpass
+      POSTGRES_DB: youpass
+    ports:
+      - "5432:5432"
+  redis:
+    image: redis:7-alpine
+    # AOF everysec + volatile-lru: see docs/share-link-design.md §5.2 and §7.5
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "volatile-lru"]
+    ports:
+      - "6379:6379"
