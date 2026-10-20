@@ -262,7 +262,7 @@ Mọi danh tính đều được băm bằng `HMAC-SHA256(secret, ...)` trước
 
 *Trade-off:* mạng di động ở Việt Nam dùng CGNAT nhiều, nên hai người lạ cùng IP và cùng model điện thoại, cùng mở link lần đầu trong 30 phút, sẽ chỉ được tính một view. Người quay lại đã có cookie nên vẫn được tính đúng. Đếm thiếu một ít được chấp nhận, vì đếm thừa (spam refresh) mới là thứ làm số liệu mất ý nghĩa.
 
-**Unique viewers** được ước lượng bằng HyperLogLog (sai số chuẩn 0,81%, tối đa 12KB mỗi link, ở dạng sparse chỉ vài chục byte khi ít người xem). Key HLL có TTL 7 ngày tính từ view gần nhất. Job flush lưu bytes thô của HLL vào `unique_viewers_hll`. Nếu key trong Redis đã hết hạn rồi được tạo lại, job sẽ `PFMERGE` với bản lưu ở PG. Phép hợp có tính idempotent, nên không mất số unique cũ mà cũng không đếm trùng.
+**Unique viewers** được ước lượng bằng HyperLogLog (sai số chuẩn 0,81%, tối đa 12KB mỗi link, ở dạng sparse chỉ vài chục byte khi ít người xem). Key HLL có TTL 7 ngày tính từ view gần nhất. Job flush lưu bytes thô của HLL vào `unique_viewers_hll`. Nếu key trong Redis đã hết hạn rồi được tạo lại, job sẽ `PFMERGE` với bản lưu ở PG. Phép hợp có tính idempotent, nên không mất số unique cũ mà cũng không đếm trùng. Request không có cookie mà IP+UA đã được thấy trong cửa sổ dedupe thì không được `PFADD`: `visitorId` của nó vừa được cấp mới nên sẽ bị tính thành một người mới, khiến `uniqueViewers` vượt `viewCount`.
 
 ### 7.3 Lọc bot
 
@@ -910,10 +910,14 @@ end
 if ARGV[4] == '1' then
   redis.call('SET', KEYS[2], '1', 'EX', ARGV[2])
 end
-if redis.call('PFADD', KEYS[4], ARGV[3]) == 1 then
-  redis.call('SADD', KEYS[5], ARGV[1])
+-- Request không cookie mà IP+UA đã thấy trong cửa sổ: gần như chắc là refresh của người đã được đếm
+-- (trình duyệt chặn cookie). visitorId của nó mới tinh, nếu PFADD sẽ làm phình số unique viewer.
+if counted == 1 or ARGV[4] ~= '1' then
+  if redis.call('PFADD', KEYS[4], ARGV[3]) == 1 then
+    redis.call('SADD', KEYS[5], ARGV[1])
+  end
+  redis.call('EXPIRE', KEYS[4], ARGV[5])
 end
-redis.call('EXPIRE', KEYS[4], ARGV[5])
 return counted
 `;
 

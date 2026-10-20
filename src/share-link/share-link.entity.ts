@@ -19,6 +19,7 @@ const bigintToNumber: ValueTransformer = {
 @Index('uq_share_links_submission_live', ['submissionId'], { unique: true, where: `"status" <> 'deleted'` })
 @Index('idx_share_links_owner_created', ['ownerId', 'createdAt'])
 export class ShareLink {
+  // Constraint name is pinned: ShareLinkService.createOrGet detects id collisions by this exact name
   @PrimaryColumn({ type: 'varchar', length: 11, primaryKeyConstraintName: 'share_links_pkey' })
   id!: string;
 
@@ -42,7 +43,8 @@ export class ShareLink {
   @Column({ name: 'unique_viewers', type: 'integer', default: 0 })
   uniqueViewers!: number;
 
-  // Raw Redis HyperLogLog bytes, used to restore the unique count if the Redis key is lost
+  // Raw Redis HyperLogLog bytes, used to restore the unique count if the Redis key is lost.
+  // select: false keeps up to 12KB per row out of normal queries; only the flush job reads it (raw SQL).
   @Column({ name: 'unique_viewers_hll', type: 'bytea', nullable: true, select: false })
   uniqueViewersHll!: Buffer | null;
 

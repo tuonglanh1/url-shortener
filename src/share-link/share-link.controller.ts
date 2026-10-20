@@ -34,6 +34,7 @@ export class ShareLinkController {
     @Res({ passthrough: true }) res: Response,
   ) {
     const { link, created } = await this.shareLinks.createOrGet(submissionId, req.user!.id);
+    // passthrough: we only set the status; Nest still serializes the returned object as the body
     res.status(created ? HttpStatus.CREATED : HttpStatus.OK);
     return toOwnerDto(link);
   }
@@ -58,6 +59,7 @@ export class ShareLinkController {
   }
 
   @Get('s/:id')
+  // Guards run in order: identify the viewer first (to skip owner views), then apply the rate limit
   @UseGuards(OptionalJwtAuthGuard, ResolveRateLimitGuard)
   @UseInterceptors(ResolveMissInterceptor)
   async resolve(@Param('id') id: string, @Req() req: AppRequest, @Res({ passthrough: true }) res: Response) {
@@ -67,9 +69,11 @@ export class ShareLinkController {
 
     // Issue the visitorId BEFORE resolving so the first request already marks it (design doc §7.2)
     const cookieVisitorId = req.cookies?.[VISITOR_COOKIE];
+    // A tampered or malformed cookie is treated like no cookie, so clients cannot inject arbitrary key material
     const visitorIdIsNew = !cookieVisitorId || !UUID_PATTERN.test(cookieVisitorId);
     const visitorId = visitorIdIsNew ? randomUUID() : cookieVisitorId!;
     if (visitorIdIsNew) {
+      // httpOnly: page scripts cannot read it. path: only sent to resolve calls, not to the rest of the API.
       res.cookie(VISITOR_COOKIE, visitorId, {
         httpOnly: true, secure: true, sameSite: 'lax', path: '/api/s', maxAge: VISITOR_COOKIE_MAX_AGE_MS,
       });

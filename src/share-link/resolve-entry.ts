@@ -20,6 +20,9 @@ export interface ResolveRow {
   display_name: string;
 }
 
+// LEFT JOINs: a link whose submission or owner row is gone still returns a row, so it resolves to
+// `gone` (410) instead of being mistaken for an id that never existed (404).
+// One PK lookup computes the whole access decision, which is then cached as a single Redis value.
 export const RESOLVE_QUERY = `
   SELECT l.status, l.version, l.owner_id,
          s.id AS submission_id, s.deleted_at AS submission_deleted_at, s.type, s.task_type,

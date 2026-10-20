@@ -29,7 +29,9 @@ export class ResolveRateLimitGuard implements CanActivate {
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const req = context.switchToHttp().getRequest<Request>();
     const res = context.switchToHttp().getResponse<Response>();
+    // req.ip is the client IP only if TRUST_PROXY matches the proxies in front of the app (see main.ts)
     const ip = req.ip ?? 'unknown';
+    // Fixed window: one counter per IP per wall-clock minute; the minute number is part of the key
     const windowKey = `rl:resolve:${ip}:${Math.floor(Date.now() / 60_000)}`;
 
     let results: [Error | null, unknown][] | null;
@@ -43,7 +45,9 @@ export class ResolveRateLimitGuard implements CanActivate {
     }
     if (!results) return true;
 
+    // exec() returns one [error, value] pair per queued command, in order: INCR, EXPIRE, TTL
     const requestCount = Number(results[0][1]);
+    // TTL returns -2 when the block key does not exist, so only a positive value means "blocked"
     const blockTtl = Number(results[2][1]);
     if (blockTtl > 0) throw tooManyRequests(res, blockTtl);
     if (requestCount > REQUESTS_PER_MINUTE) throw tooManyRequests(res, 60 - (Math.floor(Date.now() / 1000) % 60));
@@ -60,7 +64,9 @@ export class ResolveMissInterceptor implements NestInterceptor {
     const ip = context.switchToHttp().getRequest<Request>().ip ?? 'unknown';
     return next.handle().pipe(
       catchError((err: unknown) => {
+        // Only 404s count: 403/410 mean the id was real, which a guesser cannot know in advance
         if (err instanceof NotFoundException) void this.recordMiss(ip);
+        // Re-throw unchanged so Nest still sends the original 404 to the client
         return throwError(() => err);
       }),
     );
@@ -68,6 +74,7 @@ export class ResolveMissInterceptor implements NestInterceptor {
 
   private async recordMiss(ip: string): Promise<void> {
     try {
+      // EXPIRE NX sets the TTL only on the first miss, so the 10-minute window does not slide forward with every miss
       const results = await this.redis.multi().incr(missKey(ip)).expire(missKey(ip), MISS_WINDOW_SEC, 'NX').exec();
       if (Number(results?.[0][1]) > MISSES_PER_WINDOW) {
         await this.redis.set(blockKey(ip), '1', 'EX', BLOCK_SEC);

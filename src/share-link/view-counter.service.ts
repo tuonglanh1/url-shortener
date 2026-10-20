@@ -6,16 +6,25 @@ import { DataSource } from 'typeorm';
 import { REDIS } from '../redis/redis.module';
 import { ViewerContext } from './share-link.types';
 
+// Same viewer + same link within this window = one view (absorbs refreshes)
 const DEDUPE_WINDOW_SEC = 30 * 60;
+// HLL keys of links idle this long are dropped from Redis; the PG copy restores them on the next view
 const HLL_TTL_SEC = 7 * 24 * 3600;
+// Also the maximum delay before owners see new views in PostgreSQL
 const FLUSH_INTERVAL_MS = 30_000;
+// Shorter than the interval: a lock left by a crashed instance expires before the next tick
 const FLUSH_LOCK_TTL_MS = 25_000;
+// Links processed per tick for unique viewers; the rest stay in the dirty set for later ticks
 const HLL_FLUSH_BATCH = 500;
 
+// Hash linkId → views not yet written to PG. No TTL, so volatile-lru never evicts it.
 const PENDING_KEY = 'sl:views:pending';
+// The batch currently being written to PG; exists only between RENAMENX and DEL
 const FLUSHING_KEY = 'sl:views:flushing';
+// Set of link ids whose HLL changed since the last flush
 const DIRTY_HLL_KEY = 'sl:uv:dirty';
 const FLUSH_LOCK_KEY = 'sl:views:flush-lock';
+// Stored inside the flushing hash itself, so the batch and its id can never be separated
 const BATCH_ID_FIELD = '__batch_id';
 
 // Do NOT block "Zalo", "FBAN", "FB_IAB": those are in-app browsers used by real people
@@ -35,13 +44,18 @@ end
 if ARGV[4] == '1' then
   redis.call('SET', KEYS[2], '1', 'EX', ARGV[2])
 end
-if redis.call('PFADD', KEYS[4], ARGV[3]) == 1 then
-  redis.call('SADD', KEYS[5], ARGV[1])
+-- Cookieless request whose IP+UA was already seen in the window: almost certainly a refresh from someone
+-- already counted (cookies blocked). Its visitorId is brand new, so adding it would inflate unique viewers.
+if counted == 1 or ARGV[4] ~= '1' then
+  if redis.call('PFADD', KEYS[4], ARGV[3]) == 1 then
+    redis.call('SADD', KEYS[5], ARGV[1])
+  end
+  redis.call('EXPIRE', KEYS[4], ARGV[5])
 end
-redis.call('EXPIRE', KEYS[4], ARGV[5])
 return counted
 `;
 
+// Delete the lock only if we still own it: if our flush outlived the TTL, another instance may hold it now
 const RELEASE_LOCK_LUA = `
 if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
 return 0
@@ -74,6 +88,7 @@ export class ViewCounterService {
         ? this.dedupeKey(linkId, `n:${viewer.ip}|${viewer.userAgent}`)
         : visitorKey;
     const markVisitor = !viewer.userId && viewer.visitorIdIsNew ? '1' : '';
+    // HLL element uses the stable identity (never IP+UA), so a later visit with the cookie is the same person
     const uniqueElement = this.hmac(viewer.userId ? `u:${viewer.userId}` : `v:${viewer.visitorId}`);
 
     this.redis
@@ -119,6 +134,7 @@ export class ViewCounterService {
     // Assign the batch id exactly once → retries reuse it → PG skips a batch it already applied
     await this.redis.hsetnx(FLUSHING_KEY, BATCH_ID_FIELD, randomUUID());
     const { [BATCH_ID_FIELD]: batchId, ...deltasByLink } = await this.redis.hgetall(FLUSHING_KEY);
+    // Two parallel arrays feed unnest() below: one UPDATE for the whole batch instead of one per link
     const linkIds = Object.keys(deltasByLink);
     const deltas = linkIds.map((id) => Number(deltasByLink[id]));
 
@@ -140,6 +156,7 @@ export class ViewCounterService {
         );
       });
     }
+    // Only after the PG commit: a crash before this line leaves the batch for the next tick to retry
     await this.redis.del(FLUSHING_KEY);
   }
 
@@ -167,6 +184,7 @@ export class ViewCounterService {
           .expire(hllKey, HLL_TTL_SEC)
           .exec();
       }
+      // getBuffer, not get: HLL is binary and would be corrupted by UTF-8 decoding
       const [hllBytes, uniqueViewers] = await Promise.all([
         this.redis.getBuffer(hllKey),
         this.redis.pfcount(hllKey),

@@ -3,6 +3,7 @@ import Redis from 'ioredis';
 
 export const REDIS = Symbol('REDIS');
 
+// Global: any module can inject the shared client with @Inject(REDIS) without importing RedisModule
 @Global()
 @Module({
   providers: [
@@ -12,6 +13,7 @@ export const REDIS = Symbol('REDIS');
       useFactory: () =>
         new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379', {
           commandTimeout: 30,
+          // Fail fast while disconnected instead of queueing commands; callers fall back to the DB
           maxRetriesPerRequest: 1,
         }),
     },

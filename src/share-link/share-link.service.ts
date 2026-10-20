@@ -11,7 +11,10 @@ import { CachedResolveEntry, PublicSubmission, ResolveOutcome, ViewerContext } f
 import { generateShortId, SHORT_ID_PATTERN } from './short-id';
 import { ViewCounterService } from './view-counter.service';
 
+// Bump "v1" if the cached JSON shape changes, so old entries are ignored instead of misparsed
 const CACHE_PREFIX = 'sl:v1:';
+// Revocation does not depend on TTLs (every state change writes through). TTLs only bound staleness
+// when a refresh fails: `active` is the worst-case revocation delay; terminal states can live longer.
 const CACHE_TTL_MS: Record<ResolveOutcome, number> = {
   active: 60_000,
   disabled: 300_000,
@@ -25,6 +28,8 @@ const MAX_REFRESH_ATTEMPTS = 3;
 // Write only when the key is absent or the new version is higher than the cached one.
 // Race guard: a reader that read the DB before a writer committed carries an older version
 // and therefore cannot overwrite the tombstone the writer just stored.
+// Runs atomically inside Redis, so no other client can write between the GET and the SET.
+// Value format "<version>|<json>" lets Lua read the version with a regex instead of decoding the JSON.
 const SET_IF_NEWER_LUA = `
 local current = redis.call('GET', KEYS[1])
 if current then
@@ -87,6 +92,7 @@ export class ShareLinkService {
     // 404 for both "missing" and "not yours" so other students' submissions are not revealed
     if (!submission) throw new NotFoundException({ code: 'SUBMISSION_NOT_FOUND' });
 
+    // Fast path only; two parallel requests can both miss here, and the unique index settles that race below
     const existing = await this.findLiveBySubmission(submissionId);
     if (existing) return { link: existing, created: false };
 
@@ -125,6 +131,7 @@ export class ShareLinkService {
       .update()
       .set({
         status: enabled ? ShareLinkStatus.ACTIVE : ShareLinkStatus.DISABLED,
+        // Raw SQL expression: incremented by Postgres, so concurrent updates never lose a bump
         version: () => 'version + 1',
         disabledAt: enabled ? null : () => 'now()',
       })
@@ -134,6 +141,7 @@ export class ShareLinkService {
       .execute();
 
     if (!result.affected) {
+      // 0 rows: missing, not owned, or deleted. Look again only to choose the error code.
       const link = await this.links.findOneBy({ id, ownerId });
       if (link?.status === ShareLinkStatus.DELETED) {
         throw new ConflictException({ code: 'SHARE_LINK_DELETED', message: 'Link đã bị xoá vĩnh viễn' });
@@ -166,6 +174,7 @@ export class ShareLinkService {
 
   /** Call from event handlers: submission deleted/regraded, owner account suspended/deleted. */
   async refreshLinks(filter: { submissionId: string } | { ownerId: string }): Promise<void> {
+    // `column` is one of two literals chosen here, never user input, so interpolating it is safe
     const [column, value] = 'ownerId' in filter
       ? ['owner_id', filter.ownerId]
       : ['submission_id', filter.submissionId];
@@ -185,6 +194,7 @@ export class ShareLinkService {
     try {
       const raw = await this.redis.get(CACHE_PREFIX + id);
       if (!raw) return null;
+      // Split on the FIRST '|' only: the JSON (essay text, feedback) may contain '|' itself
       const separator = raw.indexOf('|');
       return { version: Number(raw.slice(0, separator)), ...JSON.parse(raw.slice(separator + 1)) };
     } catch (err) {
@@ -205,8 +215,10 @@ export class ShareLinkService {
         );
         return entry;
       })
+      // Forget the promise once settled (success or error) so the next miss loads fresh data
       .finally(() => this.inflightLoads.delete(id));
 
+    // Registered synchronously, before any await, so requests arriving in the same tick reuse it
     this.inflightLoads.set(id, load);
     return load;
   }
@@ -231,7 +243,7 @@ export class ShareLinkService {
           this.logger.error(`share link cache refresh failed id=${maskId(id)}: ${(err as Error).message}`);
           return;
         }
-        await sleep(50 * 2 ** attempt);
+        await sleep(50 * 2 ** attempt); // backoff: 100ms, then 200ms
       }
     }
   }
